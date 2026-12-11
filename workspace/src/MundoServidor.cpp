@@ -2,7 +2,7 @@
 //
 //////////////////////////////////////////////////////////////////////
 #include <fstream>
-#include "Mundo.h"
+#include "MundoServidor.h"
 #include "glut.h"
 
 #include <stdlib.h>
@@ -12,13 +12,26 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
-
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <cstdio>
+#include <cerrno>
 //////////////////////////////////////////////////////////////////////
 // Construction/Destruction
 //////////////////////////////////////////////////////////////////////
 
+void* hilo_comandos(void* d)
+{
+	CMundo* p = (CMundo*)d;
+	p->RecibeComandosJugador();
+	return NULL;
+}
+
 CMundo::CMundo()
 {
+	fd_logger = -1;
+	fd_fifo = -1;
+	fd_teclas = -1;
 	Init();
 }
 
@@ -27,6 +40,10 @@ CMundo::~CMundo()
     if (fd_logger != -1) {
         close(fd_logger);
     }
+    if (fd_fifo != -1) {
+        close(fd_fifo);
+    }
+    unlink("/tmp/fifo_coordenadas");
 }
 
 
@@ -121,22 +138,6 @@ void CMundo::OnDraw()
 
 void CMundo::OnTimer(int value)
 {	
-        if (datosCompartidos != nullptr) {
-        // Enviar al bot la posición de la pelota y de la raqueta
-        datosCompartidos->esfera = esfera;
-        datosCompartidos->raqueta1 = jugador1;
-
-        // Leer la acción indicada por el bot
-        if (datosCompartidos->accion == 1) {
-            OnKeyboardDown('w', 0, 0);
-        }
-        else if (datosCompartidos->accion == -1) {
-            OnKeyboardDown('s', 0, 0);
-        }
-        else {
-            jugador1.velocidad.y = 0;
-        }
-        }
 	jugador1.Mueve(0.025f);
 	jugador2.Mueve(0.025f);
 	esfera.Mueve(0.025f);
@@ -161,6 +162,9 @@ void CMundo::OnTimer(int value)
                 char msg[256];
                 int len = sprintf(msg, "Jugador 2 marca 1 punto, lleva un total de %d puntos.\n", puntos2);
                 write(fd_logger, msg, len);
+              
+
+                
 }
 
 	}
@@ -180,6 +184,25 @@ void CMundo::OnTimer(int value)
 		    write(fd_logger, msg, len);
 		}
 	}
+	
+	if (fd_fifo != -1)
+	{
+		char cad[200] = {};
+		sprintf(cad, "%f %f %f %f %f %f %f %f %f %f %d %d",
+			esfera.centro.x,
+			esfera.centro.y,
+			jugador1.x1,
+			jugador1.y1,
+			jugador1.x2,
+			jugador1.y2,
+			jugador2.x1,
+			jugador2.y1,
+			jugador2.x2,
+			jugador2.y2,
+			puntos1,
+			puntos2);
+		write(fd_fifo, cad, sizeof(cad));
+	}
 
 }
 
@@ -194,6 +217,25 @@ void CMundo::OnKeyboardDown(unsigned char key, int x, int y)
 	case 'l':jugador2.velocidad.y=-4;break;
 	case 'o':jugador2.velocidad.y=4;break;
 
+	}
+}
+
+void CMundo::RecibeComandosJugador()
+{
+	while (1)
+	{
+		usleep(10);
+		char cad[100];
+		int n = read(fd_teclas, cad, 1);
+		if (n <= 0)
+			break;
+
+		unsigned char key;
+		sscanf(cad, "%c", &key);
+		if (key == 's') jugador1.velocidad.y = -4;
+		if (key == 'w') jugador1.velocidad.y = 4;
+		if (key == 'l') jugador2.velocidad.y = -4;
+		if (key == 'o') jugador2.velocidad.y = 4;
 	}
 }
 
@@ -228,35 +270,31 @@ void CMundo::Init()
 	jugador2.x1=6;jugador2.y1=-1;
 	jugador2.x2=6;jugador2.y2=1;
 	
-	// Crear archivo de memoria compartida
-          int fd_memoria = open("/tmp/datos_tenis", O_CREAT | O_RDWR, 0666);
-
-          if (fd_memoria == -1) {
-              perror("Error al abrir archivo de memoria compartida");
-              datosCompartidos = nullptr;
-          } else {
-              if (ftruncate(fd_memoria, sizeof(DatosMemCompartida)) == -1) {
-                  perror("Error al establecer tamaño de memoria compartida");
-                  datosCompartidos = nullptr;
-              } else {
-                  void* memoria = mmap(NULL, sizeof(DatosMemCompartida),
-                                       PROT_READ | PROT_WRITE,
-                                       MAP_SHARED, fd_memoria, 0);
-
-                  if (memoria == MAP_FAILED) {
-                      perror("Error al mapear memoria compartida");
-                      datosCompartidos = nullptr;
-                  } else {
-                      datosCompartidos = (DatosMemCompartida*)memoria;
-                      datosCompartidos->accion = 0;
-                  }
-              }
-
-              close(fd_memoria);
-          }
-	
-	//abrir tuberia
 	puntos1 = 0;
 	puntos2 = 0;
+	
 	fd_logger = open("/tmp/fifo_tenis", O_WRONLY);
+
+	// 2. Crear y abrir FIFO para enviar coordenadas al cliente
+	unlink("/tmp/fifo_coordenadas");
+	if (mkfifo("/tmp/fifo_coordenadas", 0666) == -1 && errno != EEXIST) {
+		perror("Error al crear FIFO de coordenadas");
+		return;
+	}
+
+	fd_fifo = open("/tmp/fifo_coordenadas", O_WRONLY);
+	if (fd_fifo == -1) {
+		perror("Error al abrir FIFO de coordenadas");
+		return;
+	}
+
+	// 3. Abrir FIFO de teclas creada por el cliente y lanzar el hilo
+	fd_teclas = open("/tmp/fifo_teclas", O_RDONLY);
+	if (fd_teclas == -1) {
+		perror("Error al abrir FIFO de teclas");
+		return;
+	}
+
+	pthread_create(&thid1, NULL, hilo_comandos, this);
+                
 }
